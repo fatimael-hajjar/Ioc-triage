@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""
+app.py - Minimal Flask front-end for IOC triage
+Requirements:
+  pip install flask requests rich dnspython python-whois
+(virus total / abuseipdb / urlscan usage optional - set config.json or env vars)
+"""
+
+import os
+import json
+import hashlib
+import re
+import socket
+import ipaddress
+from urllib.parse import urlparse
+from datetime import datetime
+from functools import wraps
+
+import requests
+from flask import Flask, request, render_template_string, jsonify, send_file, redirect, url_for, flash
+
+# ---------- Load config / API keys ----------
+CONFIG_FILE = "config.json"
+API_KEYS = {"abuseipdb": None, "virustotal": None, "urlscan": None}
+
+if os.path.exists(CONFIG_FILE):
+    with open(CONFIG_FILE) as f:
+        cfg = json.load(f)
+    API_KEYS["abuseipdb"] = cfg.get("ABUSEIPDB_API_KEY") or os.getenv("ABUSEIPDB_API_KEY")
+    API_KEYS["virustotal"] = cfg.get("VIRUSTOTAL_API_KEY") or os.getenv("VIRUSTOTAL_API_KEY")
+    API_KEYS["urlscan"] = cfg.get("URLSCAN_API_KEY") or os.getenv("URLSCAN_API_KEY")
+else:
+    API_KEYS["abuseipdb"] = os.getenv("ABUSEIPDB_API_KEY")
+    API_KEYS["virustotal"] = os.getenv("VIRUSTOTAL_API_KEY")
+    API_KEYS["urlscan"] = os.getenv("URLSCAN_API_KEY")
+
+# ---------- Optional libraries detection ----------
+try:
+    import dns.resolver
+    DNS_AVAILABLE = True
+except Exception:
+    DNS_AVAILABLE = False
+
+try:
+    import whois
+    WHOIS_AVAILABLE = True
+except Exception:
+    WHOIS_AVAILABLE = False
+
+# ---------- Flask app ----------
+app = Flask(__name__)
+app.secret_key = os.getenv("FLASK_SECRET", "replace-me")  # replace in production
+
+# ---------- Helper functions (refactored) ----------
+def is_ip(s: str) -> bool:
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+def is_hash(s: str):
+    sl = s.lower()
+    if re.fullmatch(r'[0-9a-f]{32}', sl): return 'md5'
+    if re.fullmatch(r'[0-9a-f]{40}', sl): return 'sha1'
+    if re.fullmatch(r'[0-9a-f]{64}', sl): return 'sha256'
+    return None
+
+def is_url(s: str) -> bool:
+    try:
+        p = urlparse(s)
+        return p.scheme in ('http','https') and p.netloc != ''
+    except:
+        return False
+
+def guess_type(indicator: str) -> str:
+    """Use the raw indicator string (do NOT lower for file detection)."""
+    ind = indicator.strip()
+    if is_url(ind):
+        return 'url'
+    if is_ip(ind):
+        return 'ip'
+    if is_hash(ind):
+        return 'hash'
+    # domain regex (simple)
+    if re.match(r'^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$', ind):
+        return 'domain'
+    # file paths: prefer to check existence (keep raw case)
+    if os.path.exists(ind) and os.path.isfile(ind):
+        return 'file'
+    return 'unknown'
+
+def whois_lookup(name):
+    if not WHOIS_AVAILABLE:
+        return {"whois": False, "note": "WHOIS unavailable (python-whois not installed)"}
+    try:
+        w = whois.whois(name)
+        return {"whois": True, "raw": str(w)}
+    except Exception as e:
+        return {"whois": False, "error": str(e)}
+
+def dns_lookup(domain):
+    if not DNS_AVAILABLE:
+        return {"note": "DNS unavailable (dnspython not installed)"}
+    out = {}
+    for record in ['A', 'MX', 'NS', 'TXT']:
+        try:
+            answers = dns.resolver.resolve(domain, record, lifetime=3)
+            out[record] = [r.to_text() for r in answers]
+        except Exception as e:
+            out[f"{record}_error"] = str(e)
+    return out
+
+def http_check(url):
+    r = {"reachable": False}
+    try:
+        resp = requests.get(url, timeout=7, allow_redirects=True)
+        r['reachable'] = True
+        r['status_code'] = resp.status_code
+        r['content_type'] = resp.headers.get('Content-Type','')
+        r['final_url'] = resp.url
+        m = re.search(r'<title>(.+?)</title>', resp.text, re.I|re.S)
+        if m:
+            r['title'] = m.group(1).strip()
+        body = resp.text.lower()
+        if ('<form' in body) and any(k in body for k in ['login','sign in','bank']):
+            r.setdefault('heuristics', []).append('suspicious-keywords')
+        if resp.status_code >= 400:
+            r.setdefault('heuristics', []).append('error-status')
+    except requests.exceptions.RequestException as e:
+        r['error'] = f"HTTP request failed: {e}"
+    return r
+
+def resolve_ip_reverse(ip):
+    try:
+        name = socket.gethostbyaddr(ip)[0]
+        return {"reverse_dns": name}
+    except Exception as e:
+        return {"reverse_dns_error": str(e)}
+
+def compute_file_hashes(path):
+    hashes = {'md5': hashlib.md5(),'sha1': hashlib.sha1(),'sha256': hashlib.sha256()}
+    try:
+        with open(path, 'rb') as f:
+            while chunk := f.read(8192):
+                for h in hashes.values():
+                    h.update(chunk)
+        return {k: v.hexdigest() for k,v in hashes.items()}
+    except Exception as e:
+        return {"error": str(e)}
+
+# ---------- External API helpers (kept simple) ----------
+def check_abuseipdb(ip):
+    key = API_KEYS.get('abuseipdb')
+    if not key: return None
+    url = "https://api.abuseipdb.com/api/v2/check"
+    params = {"ipAddress": ip, "maxAgeInDays": 90}
+    headers = {"Key": key, "Accept": "application/json"}
+    try:
+        data = requests.get(url, headers=headers, params=params, timeout=10).json()
+        return data.get('data')
+    except Exception:
+        return None
+
+def check_virustotal(indicator):
+    key = API_KEYS.get('virustotal')
+    if not key: return {"error": "VirusTotal API key not set"}
+    headers = {"x-apikey": key}
+    try:
+        if is_hash(indicator):
+            url = f"https://www.virustotal.com/api/v3/files/{indicator}"
+        elif indicator.startswith("http"):
+            enc = base64_urlsafe_no_padding(indicator)
+            url = f"https://www.virustotal.com/api/v3/urls/{enc}"
+        else:
+            url = f"https://www.virustotal.com/api/v3/domains/{indicator}"
+        response = requests.get(url, headers=headers, timeout=10)
+        if response.status_code == 429:
+            return {"error": "VirusTotal rate limit exceeded"}
+        response.raise_for_status()
+        data = response.json()
+        return data.get("data", {}).get("attributes", {})
+    except Exception as e:
+        return {"error": f"VirusTotal request failed: {e}"}
+
+def base64_urlsafe_no_padding(s: str) -> str:
+    import base64
+    enc = base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+    return enc
+
+def check_urlscan(url):
+    key = API_KEYS.get('urlscan')
+    if not key: return None
+    try:
+        headers = {"API-Key": key, "Content-Type": "application/json"}
+        payload = {"url": url, "visibility": "private"}
+        data = requests.post("https://urlscan.io/api/v1/scan/", headers=headers, json=payload, timeout=10).json()
+        return data
+    except Exception:
+        return None
+
+# ---------- Scoring ----------
+def score_from_evidence(evidence):
+    score, weight = 0.0, 0.0
+    http = evidence.get('http',{})
+    if http.get('reachable'):
+        weight += 1
+        if 'suspicious-keywords' in http.get('heuristics',[]):
+            score += 0.8; weight += 1
+        if http.get('status_code',200) >= 400:
+            score += 0.3; weight += 0.5
+    dns = evidence.get('dns',{})
+    if dns and dns.get('A'): weight += 1
+    who = evidence.get('whois',{})
+    if who and not who.get('whois',True):
+        score += 0.2; weight += 0.5
+    elif who.get('raw') and ('privacy' in who.get('raw','').lower() or 'redacted' in who.get('raw','').lower()):
+        score += 0.2; weight += 0.5
+    vt = evidence.get('virustotal')
+    if isinstance(vt, dict):
+        stats = vt.get('last_analysis_stats', {})
+        if stats.get('malicious',0) > 0: score += 1.0; weight += 1
+        elif stats.get('suspicious',0) > 0: score += 0.5; weight += 1
+    vt_file = evidence.get('virustotal_file')
+    if isinstance(vt_file, dict):
+        stats = vt_file.get('last_analysis_stats', {})
+        if stats.get('malicious',0) > 0: score += 1.0; weight += 1
+        elif stats.get('suspicious',0) > 0: score += 0.5; weight += 1
+    abuse = evidence.get('abuseipdb')
+    if abuse:
+        confidence = abuse.get('abuseConfidenceScore',0)
+        if confidence >= 50: score += 1.0; weight +=1
+        elif confidence >= 25: score += 0.5; weight +=1
+    return round(min(1.0, score/weight),3) if weight else 0.0
+
+# ---------- Triage logic (fixed: preserve file path case) ----------
+def triage(indicator: str, submit_files: bool=False, uploaded_file_path: str=None):
+    raw = indicator.strip()
+    lowered = raw.lower()
+    t = guess_type(raw)
+    result = {"indicator": raw, "type": t, "evidence": {}, "timestamp": datetime.utcnow().isoformat() + "Z"}
+
+    if t == 'domain':
+        result['evidence']['dns'] = dns_lookup(raw)
+        result['evidence']['whois'] = whois_lookup(raw)
+        result['evidence']['http'] = http_check("http://" + raw)
+    elif t == 'url':
+        result['evidence']['http'] = http_check(raw)
+        parsed = urlparse(raw)
+        domain = parsed.hostname
+        if domain:
+            result['evidence']['dns'] = dns_lookup(domain)
+            result['evidence']['whois'] = whois_lookup(domain)
+    elif t == 'ip':
+        result['evidence']['reverse'] = resolve_ip_reverse(raw)
+        api_abuse = check_abuseipdb(raw)
+        if api_abuse: result['evidence']['abuseipdb'] = api_abuse
+    elif t == 'file':
+        # preserve file path case, compute hashes
+        file_path = raw if os.path.exists(raw) else uploaded_file_path
+        result['evidence']['hashes'] = compute_file_hashes(file_path) if file_path else {"error": "file not found"}
+        if submit_files and file_path:
+            # submit to VirusTotal if key present (this is a simple upload)
+            vt_file = check_virustotal_file(file_path) if API_KEYS.get('virustotal') else {"note":"VT key not set - not uploaded"}
+            if vt_file: result['evidence']['virustotal_file'] = vt_file
+    elif t == 'hash':
+        result['evidence']['hash'] = raw
+    else:
+        result['evidence']['note'] = "unknown indicator type; minimal checks performed"
+
+    api_vt = check_virustotal(lowered if t!='file' else result['evidence'].get('hash', ''))
+    if api_vt: result['evidence']['virustotal'] = api_vt
+
+    if t == 'url' and API_KEYS.get('urlscan'):
+        urlscan_res = check_urlscan(raw)
+        if urlscan_res: result['evidence']['urlscan'] = urlscan_res
+
+    result['confidence'] = score_from_evidence(result['evidence'])
+    if result['confidence'] >= 0.7: result['verdict'] = 'malicious'
+    elif result['confidence'] >= 0.4: result['verdict'] = 'suspicious'
+    else: result['verdict'] = 'benign/unknown'
+    return result
+
+# We re-define check_virustotal_file here (file upload)
+def check_virustotal_file(path):
+    key = API_KEYS.get('virustotal')
+    if not key:
+        return {"error": "VirusTotal API key not set"}
+    try:
+        with open(path, 'rb') as f:
+            files = {'file': (os.path.basename(path), f)}
+            headers = {"x-apikey": key}
+            response = requests.post("https://www.virustotal.com/api/v3/files", headers=headers, files=files, timeout=30)
+            response.raise_for_status()
+            data = response.json()
+            return data.get("data", {}).get("attributes", {})
+    except Exception as e:
+        return {"error": f"VirusTotal file upload failed: {e}"}
+
+# ---------- Simple storage of last results (in-memory) ----------
+RESULTS_STORE = []  # ephemeral. Persist to disk or DB for real use.
+
+# ---------- Flask routes ----------
+INDEX_HTML = """
+<!doctype html>
+<title>IOC Triage</title>
+<h2>IOC Triage</h2>
+<form method=post enctype=multipart/form-data action="/triage">
+  <label>Indicators (comma-separated):</label><br>
+  <textarea name=indicators rows=3 cols=80 placeholder="example.com, 8.8.8.8, https://bad.example/path, C:\\files\\malware.exe"></textarea><br><br>
+  <label>Upload file (optional):</label>
+  <input type=file name=file><br><br>
+  <input type=checkbox name=submit_files value=1> Submit uploaded files to third-party services (VirusTotal) <br><br>
+  <input type=submit value="Run triage">
+</form>
+<hr>
+<h3>Last results (most recent first)</h3>
+<ul>
+{% for r in results %}
+  <li><b>{{ r['indicator'] }}</b> — {{ r['type'] }} — {{ r['verdict'] }} ({{ r['confidence'] }}) — <small>{{ r['timestamp'] }}</small></li>
+{% endfor %}
+</ul>
+<p>Notes: Uploaded files will be saved temporarily to server/tmp. Use at your own risk.</p>
+"""
+
+@app.route("/", methods=["GET"])
+def index():
+    # show last 10 results
+    last = list(reversed(RESULTS_STORE))[:10]
+    return render_template_string(INDEX_HTML, results=last)
+
+@app.route("/triage", methods=["POST"])
+def triage_endpoint():
+    indicators_text = request.form.get("indicators","")
+    submit_files = True if request.form.get("submit_files") else False
+    uploaded_file = request.files.get("file")
+    uploaded_file_path = None
+    try:
+        if uploaded_file and uploaded_file.filename:
+            # save to tmp
+            os.makedirs("tmp_uploads", exist_ok=True)
+            saved_path = os.path.join("tmp_uploads", f"{datetime.utcnow().timestamp()}_{uploaded_file.filename}")
+            uploaded_file.save(saved_path)
+            uploaded_file_path = saved_path
+    except Exception as e:
+        flash(f"Failed to save uploaded file: {e}")
+
+    indicators = [i.strip() for i in indicators_text.split(",") if i.strip()]
+    if not indicators and uploaded_file_path:
+        # if no textual indicators, but a file was uploaded, treat the file path as the indicator
+        indicators = [uploaded_file_path]
+
+    results = []
+    for ind in indicators:
+        try:
+            res = triage(ind, submit_files=submit_files, uploaded_file_path=uploaded_file_path)
+            RESULTS_STORE.append(res)
+            results.append(res)
+        except Exception as e:
+            results.append({"indicator": ind, "error": str(e)})
+
+    # also write JSON export of this batch
+    timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    outfn = f"triage_report_{timestamp}.json"
+    try:
+        with open(outfn, "w") as fh:
+            json.dump(results, fh, indent=2)
+    except Exception:
+        pass
+
+    # If user prefers JSON, return JSON
+    if request.accept_mimetypes.best == 'application/json' or request.args.get('format') == 'json':
+        return jsonify(results)
+    return redirect(url_for('index'))
+
+@app.route("/reports", methods=["GET"])
+def list_reports():
+    files = [f for f in os.listdir(".") if f.startswith("triage_report_") and f.endswith(".json")]
+    files.sort(reverse=True)
+    return jsonify(files)
+
+@app.route("/download/<path:filename>")
+def download_report(filename):
+    if os.path.exists(filename):
+        return send_file(filename, as_attachment=True)
+    return "Not found", 404
+
+# ---------- Run ----------
+if __name__ == "__main__":
+    print("Starting IOC Triage web app on http://127.0.0.1:5000")
+    app.run(debug=True)
+
+import requests
+
+HYBRID_API = "https://www.hybrid-analysis.com/api/v2"
+API_KEY = "YOUR_API_KEY"
+HEADERS = {
+    "api-key": API_KEY,
+    "User-Agent": "ioc-triage-tool/1.0",
+    "accept": "application/json"
+}
+
+def submit_file_to_sandbox(file_path):
+    """Submit a file to Hybrid Analysis sandbox."""
+    url = f"{HYBRID_API}/submit/file"
+    with open(file_path, "rb") as f:
+        files = {"file": (file_path, f)}
+        data = {"environment_id": 100}  # Windows 10 x64 environment
+        response = requests.post(url, headers=HEADERS, files=files, data=data)
+    if response.status_code == 200:
+        return response.json()
+    else:
+        return {"error": response.text}
+
+def submit_url_to_sandbox(url_to_check):
+    """Submit a URL to Hybrid Analysis sandbox."""
+    url = f"{HYBRID_API}/submit/url"
+    data = {"url": url_to_check, "environment_id": 100}
+    response = requests.post(url, headers=HEADERS, data=data)
+    if response.status_code == 200:
+        return response.json()
+    else:
+        return {"error": response.text}
+
+def check_sandbox_report(job_id):
+    """Fetch report from Hybrid Analysis using job_id."""
+    url = f"{HYBRID_API}/report/{job_id}/summary"
+    response = requests.get(url, headers=HEADERS)
+    if response.status_code == 200:
+        return response.json()
+    else:
+        return {"error": response.text}
